@@ -20,6 +20,33 @@ import sys
 
 from serial.tools import list_ports
 
+# VID:PID dos chips USB-serial mais comuns em placas ESP32.  Usado para
+# auto-detectar a porta do dispositivo (equivalente ao modo "Auto" do
+# PlatformIO, que filtra as portas por estes identificadores de hardware).
+_ESP32_VIDPID = {
+    (0x10C4, 0xEA60),  # Silicon Labs CP2102/CP210x
+    (0x10C4, 0xEA70),  # Silicon Labs CP2105 (porta dupla)
+    (0x10C4, 0xEA71),  # Silicon Labs CP2108
+    (0x1A86, 0x7523),  # WCH CH340/CH341
+    (0x1A86, 0x5523),  # WCH CH341 (modo serial)
+    (0x1A86, 0x55D4),  # WCH CH9102
+    (0x0403, 0x6001),  # FTDI FT232R
+    (0x0403, 0x6010),  # FTDI FT2232
+    (0x0403, 0x6014),  # FTDI FT232H
+    (0x0403, 0x6015),  # FTDI FT-X
+    (0x067B, 0x2303),  # Prolific PL2303
+}
+
+# VIDs cujo qualquer PID indica ESP32 (USB nativo da Espressif: S2/S3/C3).
+_ESP32_VID_ANY = {0x303A}  # Espressif Systems (USB-JTAG/serial integrado)
+
+# Prioridade de exibição por VID na auto-detecção: FTDI primeiro, depois
+# CH340 (WCH); demais chips mantêm a ordem de enumeração do sistema.
+_VID_PRIORITY = {
+    0x0403: 0,  # FTDI
+    0x1A86: 1,  # WCH CH340/CH341/CH9102
+}
+
 
 class ESP32Flasher:
     """Encapsula o esptool para operações de flash e erase no ESP32."""
@@ -36,6 +63,34 @@ class ESP32Flasher:
     def list_serial_ports():
         """Retorna lista de portas seriais disponíveis."""
         return [p.device for p in list_ports.comports()]
+
+    @staticmethod
+    def detect_esp32_ports():
+        """Auto-detecta portas que provavelmente são um ESP32.
+
+        Filtra as portas seriais pelos VID:PID dos chips USB-serial comuns
+        em placas ESP32 (CP210x, CH340, FTDI, PL2303) e pelo USB nativo da
+        Espressif (VID 0x303A).  Equivale ao modo "Auto" do PlatformIO.
+
+        Returns:
+            Lista de tuplas ``(device, descrição)`` das portas candidatas,
+            ordenadas por prioridade de chip (FTDI primeiro, depois CH340,
+            demais por último).  Vazia se nenhuma casar.
+        """
+        candidates = []
+        for idx, p in enumerate(list_ports.comports()):
+            vid = getattr(p, "vid", None)
+            pid = getattr(p, "pid", None)
+            if vid is None:
+                continue
+            if vid in _ESP32_VID_ANY or (vid, pid) in _ESP32_VIDPID:
+                # Chave de ordenação: prioridade do VID e, em empate, a ordem
+                # de enumeração do sistema (idx) — estável e determinística.
+                priority = _VID_PRIORITY.get(vid, 99)
+                candidates.append((priority, idx, p.device, p.description or "USB-serial"))
+
+        candidates.sort(key=lambda c: (c[0], c[1]))
+        return [(device, desc) for _prio, _idx, device, desc in candidates]
 
     @staticmethod
     def _translate_error(line):
@@ -124,9 +179,9 @@ class ESP32Flasher:
             "--baud", str(baud),
             "--before", "default_reset",
             "--after", "hard_reset",
-            "write_flash",
-            "--flash_mode", flash_mode,
-            "--flash_size", "detect",
+            "write-flash",
+            "--flash-mode", flash_mode,
+            "--flash-size", "detect",
             "-z",
         ]
         for address, filepath in files_with_addresses:
@@ -149,7 +204,7 @@ class ESP32Flasher:
             sys.executable, "-m", "esptool",
             "--chip", "esp32",
             "--port", port,
-            "erase_flash",
+            "erase-flash",
         ]
         return self._run_cmd(cmd)
 

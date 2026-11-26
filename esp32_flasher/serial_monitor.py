@@ -37,18 +37,44 @@ class SerialMonitor:
         self.timestamps_enabled: bool = False
         self.crlf_enabled: bool = True
 
-    def start(self, port, baud=115200):
+    def start(self, port, baud=115200, reset=True):
         """Abre a porta serial e inicia leitura em thread daemon.
+
+        A porta é aberta com DTR e RTS desativados, para que a abertura não
+        acione o circuito de auto-reset da placa (DTR→IO0, RTS→EN). O padrão
+        do pyserial ativa as duas linhas ao abrir, e a transição costuma
+        reiniciar o ESP32.
 
         Args:
             port: Porta serial (ex: COM3).
             baud: Baud rate (padrão: 115200).
+            reset: True para reiniciar o ESP32 logo após abrir, com um pulso
+                em RTS (EN em nível baixo por 100 ms, IO0 em alto: boot
+                normal). False para abrir sem reiniciar.
         """
         # Evita iniciar duas vezes (vazaria thread/porta).
         if self._running:
             return
         self._stop_requested = False
-        self._serial = serial.Serial(port, baud, timeout=1)
+
+        ser = serial.Serial()
+        ser.port = port
+        ser.baudrate = baud
+        ser.timeout = 1
+        # Definidos antes do open(): o pyserial aplica este estado na abertura.
+        ser.dtr = False
+        ser.rts = False
+        ser.open()
+        try:
+            if reset:
+                self._set_rts(ser, True)   # EN em nível baixo: chip em reset
+                time.sleep(0.1)
+                self._set_rts(ser, False)  # libera EN: boot normal
+        except (serial.SerialException, OSError):
+            ser.close()
+            raise
+
+        self._serial = ser
         self._running = True
         self._thread = threading.Thread(target=self._read_loop, daemon=True)
         self._thread.start()
@@ -83,6 +109,20 @@ class SerialMonitor:
             return True
         except (serial.SerialException, OSError):
             return False
+
+    @staticmethod
+    def _set_rts(ser, state: bool):
+        """Altera RTS e reaplica DTR.
+
+        No Windows, adaptadores com o driver usbser.sys só propagam a mudança
+        de RTS quando DTR também é escrito (mesmo contorno do esptool).
+
+        Args:
+            ser: Porta serial aberta.
+            state: Novo estado de RTS.
+        """
+        ser.rts = state
+        ser.dtr = ser.dtr
 
     @property
     def is_running(self):

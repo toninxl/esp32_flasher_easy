@@ -1,1 +1,1 @@
-"""ESP32 Flasher GUI — Ferramenta para gravar firmware em dispositivos ESP32."""
+"""Easymine Gateway Updater — Ferramenta para atualizar o firmware do Easymine Gateway (ESP32)."""

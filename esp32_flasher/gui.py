@@ -1,11 +1,13 @@
-"""Interface gráfica CustomTkinter para o ESP32 Flasher Easy.
+"""Interface gráfica CustomTkinter para o Easymine Gateway Updater.
 
 Versão simplificada para usuários não técnicos:
 - Importação de firmware via arquivo ZIP (busca .bin por padrão de nome)
 - Chip fixo ESP32 — sem seletor de chip
 - Baud de flash fixo em 921600 — sem campo editável
 - Erase flash sempre ativo antes de gravar
-- Monitor serial abre automaticamente após gravação bem-sucedida
+- Monitor serial abre após gravação bem-sucedida (opcional, via checkbox)
+- Reset do ESP32 (DTR/RTS) ao abrir o monitor é opcional, via checkbox
+- Log pode ser salvo em arquivo .txt (botão "Salvar Log")
 - CRLF sempre ativo no envio serial
 - Erros do esptool traduzidos para português com dicas contextuais
 - Sem botão "Limpar Flash", sem "Detectar chip", sem filtro regex
@@ -14,23 +16,18 @@ Versão simplificada para usuários não técnicos:
 import json
 import os
 import re
+import sys
 import tempfile
 import threading
 import zipfile
+from datetime import datetime
 from pathlib import Path
-from tkinter import filedialog
+from tkinter import filedialog, messagebox
 
 import customtkinter as ctk
 
 from esp32_flasher.flasher import ESP32Flasher
 from esp32_flasher.serial_monitor import SerialMonitor
-
-# ── Suporte opcional a drag-and-drop ──────────────────────────────────────────
-try:
-    import tkinterdnd2
-    _DND_AVAILABLE = True
-except ImportError:
-    _DND_AVAILABLE = False
 
 # Chip fixo — apenas ESP32 suportado nesta versão simplificada
 _FIXED_CHIP = "ESP32"
@@ -46,32 +43,45 @@ _FIXED_ADDRESSES = {
 # Baud rate fixo para gravação (não editável pelo usuário)
 _FLASH_BAUD = 921600
 
-# Diretório e arquivo de configuração em ~/.esp32_flasher_easy/config.json
-_CONFIG_DIR = Path.home() / ".esp32_flasher_easy"
+# Diretório e arquivo de configuração em ~/.easymine_gateway_updater/config.json
+_CONFIG_DIR = Path.home() / ".easymine_gateway_updater"
 CONFIG_FILE = _CONFIG_DIR / "config.json"
 
 # Regex para parsear progresso do esptool: "Writing at 0x00010000... (45 %)"
 _RE_PROGRESS = re.compile(r"\((\d+)\s*%\)")
 
-class ESP32FlasherApp(ctk.CTk if not _DND_AVAILABLE else tkinterdnd2.TkinterDnD.Tk):
-    """Janela principal da aplicação ESP32 Flasher Easy."""
+
+def _resource_path(*parts: str) -> Path:
+    """Resolve caminho de recurso (assets) em dev e em build PyInstaller.
+
+    Em modo frozen os recursos são extraídos para ``sys._MEIPASS``; em
+    desenvolvimento ficam ao lado deste módulo.
+
+    Args:
+        *parts: Componentes do caminho relativo dentro do pacote.
+
+    Returns:
+        Caminho absoluto para o recurso.
+    """
+    if getattr(sys, "frozen", False):
+        base = Path(getattr(sys, "_MEIPASS", Path(__file__).parent))
+    else:
+        base = Path(__file__).parent
+    return base.joinpath(*parts)
+
+class ESP32FlasherApp(ctk.CTk):
+    """Janela principal da aplicação Easymine Gateway Updater."""
 
     def __init__(self):
         """Inicializa a interface gráfica simplificada."""
-        if _DND_AVAILABLE:
-            # TkinterDnD.Tk.__init__ não aceita argumentos adicionais
-            tkinterdnd2.TkinterDnD.Tk.__init__(self)
-            # Aplica configurações visuais do CustomTkinter manualmente
-            ctk.set_appearance_mode("dark")
-            ctk.set_default_color_theme("blue")
-        else:
-            super().__init__()
-            ctk.set_appearance_mode("dark")
-            ctk.set_default_color_theme("blue")
+        super().__init__()
+        ctk.set_appearance_mode("dark")
+        ctk.set_default_color_theme("blue")
 
-        self.title("ESP32 Flasher Easy")
+        self.title("Easymine Gateway Updater")
         self.geometry("700x650")
         self.minsize(600, 550)
+        self._set_window_icon()
 
         self.flasher = ESP32Flasher(output_callback=self._on_flash_output)
         self.serial_monitor = SerialMonitor(callback=self._on_serial_data)
@@ -80,24 +90,45 @@ class ESP32FlasherApp(ctk.CTk if not _DND_AVAILABLE else tkinterdnd2.TkinterDnD.
         # CRLF sempre ativo — sem checkbox exposto ao usuário
         self.serial_monitor.crlf_enabled = True
 
-        # Variáveis internas de comportamento (não exibidas como checkbox)
+        # erase_var: comportamento fixo (sempre ativo, sem checkbox)
         self.erase_var = ctk.BooleanVar(value=True)
+        # monitor_var: controla se o monitor serial abre após gravar (checkbox)
         self.monitor_var = ctk.BooleanVar(value=True)
+        # monitor_reset_var: reinicia o ESP32 (pulso RTS) ao abrir o monitor.
+        # Desmarcado, o monitor abre sem DTR/RTS e não reinicia o gateway.
+        self.monitor_reset_var = ctk.BooleanVar(value=True)
 
-        # Variáveis dos campos de arquivo
-        self._file_entries: dict[str, ctk.CTkEntry] = {}
-        # Labels de endereço (somente leitura) — referenciados para consistência
-        self._addr_labels: dict[str, ctk.CTkLabel] = {}
-        # Botões "Selecionar..." — referenciados em _set_buttons_state
-        self._file_browse_btns: list[ctk.CTkButton] = []
+        # Caminhos dos arquivos .bin (preenchidos via importação ZIP)
+        self._file_paths: dict[str, str] = {}
+        # Labels que exibem os nomes dos arquivos encontrados no ZIP
+        self._file_labels: dict[str, ctk.CTkLabel] = {}
 
         self._build_ui()
-        self._setup_dnd()
         self._load_config()
         self._refresh_ports()
 
-        if not _DND_AVAILABLE:
-            self.log_append("[Info] tkinterdnd2 não instalado — drag-and-drop desativado")
+    def _set_window_icon(self):
+        """Define o ícone da janela (barra de título e barra de tarefas).
+
+        Usa ``iconbitmap`` com o ``.ico`` no Windows e ``iconphoto`` (via
+        Pillow) como reforço multiplataforma para a barra de tarefas.
+        Falhas são silenciosas — o ícone é puramente cosmético.
+        """
+        ico_path = _resource_path("assets", "icon.ico")
+        png_path = _resource_path("assets", "logo.png")
+        try:
+            if ico_path.is_file():
+                self.iconbitmap(default=str(ico_path))
+        except Exception:  # noqa: BLE001 — ícone é cosmético
+            pass
+        try:
+            if png_path.is_file():
+                from PIL import Image, ImageTk
+
+                self._icon_image = ImageTk.PhotoImage(Image.open(png_path))
+                self.iconphoto(True, self._icon_image)
+        except Exception:  # noqa: BLE001 — ícone é cosmético
+            pass
 
     # ── Construção da UI ──────────────────────────────────────────────
 
@@ -137,12 +168,12 @@ class ESP32FlasherApp(ctk.CTk if not _DND_AVAILABLE else tkinterdnd2.TkinterDnD.
 
         # Botão "Importar Firmware" (abre ZIP)
         self.btn_import_fw = ctk.CTkButton(
-            files_frame, text="Importar Firmware", width=160,
+            files_frame, text="Importar Firmware (.zip)", width=200,
             command=self._import_firmware_zip,
         )
-        self.btn_import_fw.grid(row=0, column=0, columnspan=4, padx=5, pady=(5, 8), sticky="w")
+        self.btn_import_fw.grid(row=0, column=0, columnspan=3, padx=5, pady=(5, 8), sticky="w")
 
-        # 4 linhas de arquivo: endereço (label read-only) | caminho | Selecionar...
+        # 4 linhas de arquivo (somente leitura — preenchidas via importação ZIP)
         file_rows = [
             ("bootloader", "Bootloader:"),
             ("partitions", "Partitions:"),
@@ -151,32 +182,39 @@ class ESP32FlasherApp(ctk.CTk if not _DND_AVAILABLE else tkinterdnd2.TkinterDnD.
         ]
 
         for i, (key, label_text) in enumerate(file_rows):
-            ui_row = i + 1  # linha 0 é o botão Importar Firmware
+            ui_row = i + 1
 
             ctk.CTkLabel(files_frame, text=label_text).grid(
                 row=ui_row, column=0, padx=5, pady=3, sticky="w",
             )
 
-            # Endereço como label estático (read-only)
-            addr_label = ctk.CTkLabel(
+            ctk.CTkLabel(
                 files_frame,
                 text=_FIXED_ADDRESSES[key],
                 width=70,
                 font=ctk.CTkFont(family="Courier", size=12),
-            )
-            addr_label.grid(row=ui_row, column=1, padx=5, pady=3)
-            self._addr_labels[key] = addr_label
+            ).grid(row=ui_row, column=1, padx=5, pady=3)
 
-            file_entry = ctk.CTkEntry(files_frame)
-            file_entry.grid(row=ui_row, column=2, padx=5, pady=3, sticky="ew")
-            self._file_entries[key] = file_entry
-
-            btn = ctk.CTkButton(
-                files_frame, text="Selecionar...", width=100,
-                command=lambda k=key: self._select_file(k),
+            file_label = ctk.CTkLabel(
+                files_frame,
+                text="(nenhum arquivo)",
+                anchor="w",
+                text_color="gray",
             )
-            btn.grid(row=ui_row, column=3, padx=5, pady=3)
-            self._file_browse_btns.append(btn)
+            file_label.grid(row=ui_row, column=2, padx=5, pady=3, sticky="ew")
+            self._file_labels[key] = file_label
+
+        # Label de resultado da importação (visível, fora do terminal)
+        self.import_result_label = ctk.CTkLabel(
+            files_frame,
+            text="",
+            anchor="w",
+            font=ctk.CTkFont(size=13, weight="bold"),
+        )
+        self.import_result_label.grid(
+            row=len(file_rows) + 1, column=0, columnspan=3,
+            padx=5, pady=(5, 5), sticky="ew",
+        )
 
         row += 1
 
@@ -197,6 +235,26 @@ class ESP32FlasherApp(ctk.CTk if not _DND_AVAILABLE else tkinterdnd2.TkinterDnD.
         )
         self.btn_monitor.grid(row=0, column=1, padx=5, pady=5)
 
+        # Checkbox: abre o monitor serial automaticamente após gravar
+        self.chk_open_monitor = ctk.CTkCheckBox(
+            btn_frame, text="Abrir monitor serial após gravar",
+            variable=self.monitor_var,
+        )
+        self.chk_open_monitor.grid(row=0, column=2, padx=10, pady=5, sticky="w")
+
+        self.btn_save_log = ctk.CTkButton(
+            btn_frame, text="Salvar Log",
+            command=self._save_log,
+        )
+        self.btn_save_log.grid(row=1, column=0, padx=5, pady=5)
+
+        # Checkbox: reinicia o ESP32 ao abrir o monitor (desmarcar evita o reset)
+        self.chk_monitor_reset = ctk.CTkCheckBox(
+            btn_frame, text="Reiniciar ESP32 ao abrir monitor",
+            variable=self.monitor_reset_var,
+        )
+        self.chk_monitor_reset.grid(row=1, column=2, padx=10, pady=5, sticky="w")
+
         row += 1
 
         # --- Área de Log (com suporte a tag "error" para texto vermelho) ---
@@ -213,6 +271,15 @@ class ESP32FlasherApp(ctk.CTk if not _DND_AVAILABLE else tkinterdnd2.TkinterDnD.
         self.progress_bar = ctk.CTkProgressBar(self, mode="determinate")
         self.progress_bar.set(0)
         self.progress_bar.grid(row=row, column=0, padx=10, pady=(0, 2), sticky="ew")
+
+        row += 1
+
+        # --- Banner de resultado da gravação (grande, colorido, bem visível) ---
+        self.flash_result_label = ctk.CTkLabel(
+            self, text="", anchor="center",
+            font=ctk.CTkFont(size=18, weight="bold"),
+        )
+        self.flash_result_label.grid(row=row, column=0, padx=10, pady=(2, 4), sticky="ew")
 
         row += 1
 
@@ -252,63 +319,20 @@ class ESP32FlasherApp(ctk.CTk if not _DND_AVAILABLE else tkinterdnd2.TkinterDnD.
         self.status_label = ctk.CTkLabel(self, text="Pronto", anchor="w")
         self.status_label.grid(row=row, column=0, padx=10, pady=(0, 5), sticky="ew")
 
-    # ── Drag-and-drop ─────────────────────────────────────────────────
-
-    def _setup_dnd(self):
-        """Registra handlers de drag-and-drop nos entries de arquivo.
-
-        Silencioso quando tkinterdnd2 não está disponível.
-        """
-        if not _DND_AVAILABLE:
-            return
-
-        for key, entry in self._file_entries.items():
-            entry.drop_target_register(tkinterdnd2.DND_FILES)
-            entry.dnd_bind("<<Drop>>", lambda event, k=key: self._on_file_drop(event, k))
-
-    def _on_file_drop(self, event, key: str):
-        """Preenche o entry de arquivo com o caminho recebido via drag-and-drop.
-
-        Trata o formato do tkinterdnd2 que pode envolver caminhos em chaves
-        ``{/path/with spaces/file.bin}`` ou sem, com múltiplos arquivos
-        separados por espaço.
-
-        Args:
-            event: Evento DnD com ``event.data`` contendo o(s) caminho(s).
-            key:   Chave do campo destino (bootloader/partitions/boot_app0/firmware).
-        """
-        raw: str = event.data.strip()
-
-        # O tkinterdnd2 envolve caminhos com espaços em chaves
-        if raw.startswith("{") and raw.endswith("}"):
-            path = raw[1:-1]
-        else:
-            # Pega somente o primeiro arquivo se vários foram arrastados
-            path = raw.split()[0]
-
-        if not path.lower().endswith(".bin"):
-            self.log_append(f"[DnD] Ignorado: '{Path(path).name}' não é .bin")
-            return
-
-        entry = self._file_entries[key]
-        entry.delete(0, "end")
-        entry.insert(0, path)
-        self.log_append(f"[DnD] {key} <- {Path(path).name}")
-
     # ── Importar Firmware via ZIP ─────────────────────────────────────
 
+    def _reset_file_labels(self):
+        """Limpa todos os caminhos de arquivo e reseta labels para o estado inicial."""
+        self._file_paths.clear()
+        for key, label in self._file_labels.items():
+            if key == "boot_app0":
+                label.configure(text="(opcional)", text_color="gray")
+            else:
+                label.configure(text="(nenhum arquivo)", text_color="gray")
+        self.import_result_label.configure(text="", text_color="gray")
+
     def _import_firmware_zip(self):
-        """Abre seletor de arquivo ZIP e extrai .bin para campos de firmware.
-
-        Extrai o ZIP em diretório temporário, percorre todos os arquivos
-        (incluindo subdiretórios) e identifica cada .bin pelo nome:
-          - "bootloader" no nome → campo bootloader
-          - "partitions" no nome → campo partitions
-          - "boot_app0" no nome  → campo boot_app0 (opcional)
-          - "firmware.bin" exato OU maior .bin restante → campo firmware
-
-        Após identificação, preenche os entries e loga um resumo.
-        """
+        """Abre seletor de arquivo ZIP e extrai .bin para campos de firmware."""
         zip_path = filedialog.askopenfilename(
             title="Selecionar arquivo de firmware (.zip)",
             filetypes=[("Arquivo ZIP", "*.zip"), ("Todos", "*.*")],
@@ -316,22 +340,24 @@ class ESP32FlasherApp(ctk.CTk if not _DND_AVAILABLE else tkinterdnd2.TkinterDnD.
         if not zip_path:
             return
 
-        # Valida que é um ZIP antes de tentar extrair
+        # Sempre limpa estado anterior ao importar novo ZIP
+        self._reset_file_labels()
+
         if not zipfile.is_zipfile(zip_path):
-            self.log_append_error(f"[Erro] Arquivo selecionado não é um ZIP válido: {zip_path}")
+            msg = "Arquivo selecionado nao e um ZIP valido"
+            self.import_result_label.configure(text=msg, text_color="#ff4444")
+            self.log_append_error(f"[Erro] {msg}: {zip_path}")
             return
 
-        # Extrai para diretório temporário (não apagado automaticamente —
-        # persiste até o SO limpar /tmp ou o usuário encerrar a sessão)
         extract_dir = tempfile.mkdtemp(prefix="esp32fw_")
         try:
             with zipfile.ZipFile(zip_path, "r") as zf:
                 zf.extractall(extract_dir)
         except zipfile.BadZipFile as exc:
-            self.log_append_error(f"[Erro] Falha ao extrair ZIP: {exc}")
+            msg = f"Falha ao extrair ZIP: {exc}"
+            self.import_result_label.configure(text=msg, text_color="#ff4444")
+            self.log_append_error(f"[Erro] {msg}")
             return
-
-        self.log_append(f"[ZIP] Extraído para: {extract_dir}")
 
         # Coleta todos os .bin extraídos (busca recursiva)
         all_bins: list[Path] = []
@@ -341,7 +367,9 @@ class ESP32FlasherApp(ctk.CTk if not _DND_AVAILABLE else tkinterdnd2.TkinterDnD.
                     all_bins.append(Path(root) / fname)
 
         if not all_bins:
-            self.log_append("[ZIP] Nenhum arquivo .bin encontrado no ZIP.")
+            msg = "Nenhum arquivo .bin encontrado no ZIP"
+            self.import_result_label.configure(text=msg, text_color="#ff4444")
+            self.log_append_error(f"[Erro] {msg}")
             return
 
         # Classifica cada .bin pelo padrão de nome
@@ -374,46 +402,61 @@ class ESP32FlasherApp(ctk.CTk if not _DND_AVAILABLE else tkinterdnd2.TkinterDnD.
                 f"[ZIP] firmware identificado pelo maior .bin restante: {largest.name}"
             )
 
-        # Preenche os entries com os caminhos encontrados
-        for key, bin_path in mapped.items():
-            if bin_path is not None:
-                entry = self._file_entries[key]
-                entry.delete(0, "end")
-                entry.insert(0, str(bin_path))
-                self.log_append(f"[ZIP] {key} ({_FIXED_ADDRESSES[key]}): {bin_path.name}")
-            elif key == "boot_app0":
-                # boot_app0 é opcional — apenas loga, não bloqueia
-                self.log_append("[ZIP] boot_app0 não encontrado (campo deixado vazio)")
-            else:
-                self.log_append(f"[ZIP] Aviso: {key} não encontrado no ZIP")
+        # Atualiza caminhos internos e labels de exibição
+        missing_essential = []
 
-        self.log_append(f"[ZIP] Importação concluída de: {Path(zip_path).name}")
+        for key, bin_path in mapped.items():
+            label = self._file_labels[key]
+            if bin_path is not None:
+                self._file_paths[key] = str(bin_path)
+                label.configure(text=bin_path.name, text_color="#66cc66")
+            else:
+                if key == "boot_app0":
+                    label.configure(text="(opcional — nao encontrado)", text_color="gray")
+                else:
+                    label.configure(text="NAO ENCONTRADO", text_color="#ff4444")
+                    missing_essential.append(key)
+
+        zip_name = Path(zip_path).name
+        if missing_essential:
+            nomes = ", ".join(missing_essential)
+            msg = f"Faltam arquivos essenciais: {nomes}"
+            self.import_result_label.configure(text=msg, text_color="#ff4444")
+            self.log_append_error(
+                f"[Erro] {msg}\n"
+                "  -> O ZIP deve conter bootloader, partitions e firmware (.bin)."
+            )
+        else:
+            msg = f"Firmware importado com sucesso: {zip_name}"
+            self.import_result_label.configure(text=msg, text_color="#66cc66")
+            self.log_append(f"[ZIP] Importacao concluida de: {zip_name}")
 
     # ── Ações ─────────────────────────────────────────────────────────
 
     def _refresh_ports(self):
-        """Atualiza a lista de portas seriais disponíveis."""
+        """Atualiza a lista de portas e auto-detecta a porta do ESP32.
+
+        Espelha o modo "Auto" do PlatformIO: filtra as portas pelos VID:PID
+        dos chips USB-serial comuns em placas ESP32 e seleciona a mais
+        provável automaticamente.  Se nenhuma for identificada como ESP32,
+        cai para a primeira porta disponível.
+        """
         ports = self.flasher.list_serial_ports()
         self.port_combo.configure(values=ports)
-        if ports:
-            self.port_combo.set(ports[0])
-        else:
+
+        if not ports:
             self.port_combo.set("")
+            self._set_status("Nenhuma porta encontrada — conecte o Gateway via USB")
+            return
 
-    def _select_file(self, key: str):
-        """Abre diálogo para selecionar arquivo .bin individualmente.
-
-        Args:
-            key: Chave do campo de arquivo (bootloader/partitions/boot_app0/firmware).
-        """
-        filepath = filedialog.askopenfilename(
-            title=f"Selecionar {key}",
-            filetypes=[("Binários", "*.bin"), ("Todos", "*.*")],
-        )
-        if filepath:
-            entry = self._file_entries[key]
-            entry.delete(0, "end")
-            entry.insert(0, filepath)
+        detected = self.flasher.detect_esp32_ports()
+        if detected:
+            device, desc = detected[0]
+            self.port_combo.set(device)
+            self._set_status(f"ESP32 detectado automaticamente: {device} ({desc})")
+        else:
+            self.port_combo.set(ports[0])
+            self._set_status(f"Porta {ports[0]} selecionada (ESP32 nao identificado)")
 
     def _start_flash(self):
         """Inicia gravação de firmware em thread separada.
@@ -434,22 +477,22 @@ class ESP32FlasherApp(ctk.CTk if not _DND_AVAILABLE else tkinterdnd2.TkinterDnD.
         required_keys = ["bootloader", "partitions", "firmware"]
 
         for key in ["bootloader", "partitions", "boot_app0", "firmware"]:
-            filepath = self._file_entries[key].get().strip()
+            filepath = self._file_paths.get(key, "")
             address = _FIXED_ADDRESSES[key]
 
             if filepath:
                 if not os.path.isfile(filepath):
-                    self._set_status(f"Erro: arquivo não encontrado — {Path(filepath).name}")
+                    self._set_status(f"Erro: arquivo nao encontrado — {Path(filepath).name}")
                     self.log_append_error(
-                        f"[Erro] Arquivo não encontrado: {filepath}"
+                        f"[Erro] Arquivo nao encontrado: {filepath}"
                     )
                     return
                 files_with_addresses.append((address, filepath))
             elif key in required_keys:
-                self._set_status(f"Erro: {key} é obrigatório")
+                self._set_status(f"Erro: {key} e obrigatorio")
                 self.log_append_error(
-                    f"[Erro] Campo obrigatório vazio: {key}\n"
-                    "Use 'Importar Firmware' ou 'Selecionar...' para escolher o arquivo."
+                    f"[Erro] Campo obrigatorio vazio: {key}\n"
+                    "Use 'Importar Firmware' para importar o arquivo ZIP."
                 )
                 return
 
@@ -462,6 +505,7 @@ class ESP32FlasherApp(ctk.CTk if not _DND_AVAILABLE else tkinterdnd2.TkinterDnD.
         self._set_buttons_state(False)
         self._set_status("Gravando...")
         self.progress_bar.set(0)
+        self.flash_result_label.configure(text="")
 
         self.log_append("=" * 50)
         self.log_append(
@@ -508,11 +552,26 @@ class ESP32FlasherApp(ctk.CTk if not _DND_AVAILABLE else tkinterdnd2.TkinterDnD.
         if returncode == 0:
             self.progress_bar.set(1.0)
             self._set_status("Gravacao concluida com sucesso!")
-            # Monitor sempre abre após gravação bem-sucedida
-            self._start_monitor(port)
+            self.flash_result_label.configure(
+                text="✓  FIRMWARE GRAVADO COM SUCESSO", text_color="#22aa44",
+            )
+            messagebox.showinfo(
+                "Gravação concluída", "Firmware gravado com sucesso!",
+            )
+            # Monitor abre apenas se a checkbox estiver marcada
+            if self.monitor_var.get():
+                self._start_monitor(port)
         else:
             self.progress_bar.set(0)
             self._set_status(f"Erro na gravacao (codigo {returncode})")
+            self.flash_result_label.configure(
+                text=f"✗  ERRO NA GRAVAÇÃO (código {returncode})", text_color="#ff4444",
+            )
+            messagebox.showerror(
+                "Erro na gravação",
+                f"A gravação falhou (código {returncode}).\n"
+                "Veja o log para detalhes.",
+            )
 
     def _toggle_monitor(self):
         """Abre ou fecha o monitor serial manualmente."""
@@ -539,15 +598,17 @@ class ESP32FlasherApp(ctk.CTk if not _DND_AVAILABLE else tkinterdnd2.TkinterDnD.
         except ValueError:
             baud = 115200
 
+        reset = self.monitor_reset_var.get()
         try:
-            self.serial_monitor.start(port, baud)
+            self.serial_monitor.start(port, baud, reset=reset)
         except Exception as exc:  # noqa: BLE001
             self.log_append_error(f"[Erro ao abrir monitor] {exc}")
             self._set_status("Erro no monitor serial")
             self.btn_monitor.configure(text="Monitor Serial")
             return
 
-        self.log_append(f"[Monitor serial aberto — {port} @ {baud}]")
+        reset_info = "ESP32 reiniciado" if reset else "sem reiniciar o ESP32"
+        self.log_append(f"[Monitor serial aberto — {port} @ {baud}, {reset_info}]")
         self._set_status("Monitor Serial")
         self.btn_monitor.configure(text="Parar Monitor")
 
@@ -640,6 +701,39 @@ class ESP32FlasherApp(ctk.CTk if not _DND_AVAILABLE else tkinterdnd2.TkinterDnD.
         self.log_text.see("end")
         self.log_text.configure(state="disabled")
 
+    def _save_log(self):
+        """Salva todo o conteúdo da área de log em um arquivo .txt (UTF-8).
+
+        Sugere o nome ``easymine_log_AAAA-MM-DD_HH-MM-SS.txt``. As cores não
+        são preservadas; as linhas de erro mantêm o prefixo ``[ERRO]``/``[Erro``.
+        """
+        content = self.log_text.get("1.0", "end-1c")
+        if not content.strip():
+            messagebox.showinfo("Salvar log", "O log está vazio. Não há nada para salvar.")
+            return
+
+        default_name = datetime.now().strftime("easymine_log_%Y-%m-%d_%H-%M-%S.txt")
+        path = filedialog.asksaveasfilename(
+            title="Salvar log como",
+            initialfile=default_name,
+            defaultextension=".txt",
+            filetypes=[("Arquivo de texto", "*.txt"), ("Todos", "*.*")],
+        )
+        if not path:
+            return  # usuário cancelou
+
+        try:
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(content)
+                if not content.endswith("\n"):
+                    f.write("\n")
+        except OSError as exc:
+            messagebox.showerror("Salvar log", f"Não foi possível salvar o log:\n{exc}")
+            self._set_status("Erro ao salvar log")
+            return
+
+        self._set_status(f"Log salvo em {path}")
+
     def _set_status(self, text: str):
         """Atualiza a barra de status.
 
@@ -664,25 +758,20 @@ class ESP32FlasherApp(ctk.CTk if not _DND_AVAILABLE else tkinterdnd2.TkinterDnD.
         self.btn_monitor.configure(state=state)
         self.btn_refresh.configure(state=state)
         self.btn_import_fw.configure(state=state)
+        self.chk_open_monitor.configure(state=state)
+        self.chk_monitor_reset.configure(state=state)
 
         # Campos de conexão
         self.port_combo.configure(state=state)
         self.monitor_baud_entry.configure(state=state)
 
-        # Campos de arquivo (.bin)
-        for entry in self._file_entries.values():
-            entry.configure(state=state)
-
-        # Botões "Selecionar..." de cada arquivo
-        for btn in self._file_browse_btns:
-            btn.configure(state=state)
-
     # ── Persistência ──────────────────────────────────────────────────
 
     def _load_config(self):
-        """Carrega configurações salvas de ~/.esp32_flasher_easy/config.json.
+        """Carrega configurações salvas de ~/.easymine_gateway_updater/config.json.
 
-        Campos salvos: port, monitor_baud, timestamps, file_*.
+        Campos salvos: port, monitor_baud, timestamps, open_monitor,
+        monitor_reset, file_*.
         Campos fixos (chip, baud flash, erase, crlf) não são restaurados.
         """
         if not CONFIG_FILE.is_file():
@@ -704,26 +793,37 @@ class ESP32FlasherApp(ctk.CTk if not _DND_AVAILABLE else tkinterdnd2.TkinterDnD.
             self.timestamps_var.set(cfg["timestamps"])
             self.serial_monitor.timestamps_enabled = cfg["timestamps"]
 
+        if "open_monitor" in cfg:
+            self.monitor_var.set(cfg["open_monitor"])
+
+        if "monitor_reset" in cfg:
+            self.monitor_reset_var.set(cfg["monitor_reset"])
+
         # Restaura caminhos de arquivo salvos
-        for key in self._file_entries:
+        for key in ["bootloader", "partitions", "boot_app0", "firmware"]:
             path = cfg.get(f"file_{key}", "")
-            if path:
-                self._file_entries[key].delete(0, "end")
-                self._file_entries[key].insert(0, path)
+            if path and os.path.isfile(path):
+                self._file_paths[key] = path
+                self._file_labels[key].configure(
+                    text=Path(path).name, text_color="#66cc66",
+                )
 
     def _save_config(self):
-        """Salva configurações atuais em ~/.esp32_flasher_easy/config.json.
+        """Salva configurações atuais em ~/.easymine_gateway_updater/config.json.
 
-        Persiste apenas: port, monitor_baud, timestamps e file_*.
+        Persiste apenas: port, monitor_baud, timestamps, open_monitor,
+        monitor_reset e file_*.
         Configurações fixas (chip, baud flash, erase, crlf) não são salvas.
         """
         cfg = {
             "port": self.port_combo.get(),
             "monitor_baud": self.monitor_baud_entry.get(),
             "timestamps": self.timestamps_var.get(),
+            "open_monitor": self.monitor_var.get(),
+            "monitor_reset": self.monitor_reset_var.get(),
         }
-        for key in self._file_entries:
-            cfg[f"file_{key}"] = self._file_entries[key].get()
+        for key in ["bootloader", "partitions", "boot_app0", "firmware"]:
+            cfg[f"file_{key}"] = self._file_paths.get(key, "")
 
         try:
             _CONFIG_DIR.mkdir(parents=True, exist_ok=True)

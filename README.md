@@ -1,6 +1,6 @@
-# ESP32 Flasher Easy
+# Easymine Gateway Updater
 
-Versao simplificada do [ESP32 Flasher](https://github.com/toninxl/esp32_flasher) para usuarios sem conhecimento tecnico. Interface grafica minimalista com suporte a importacao de firmware via ZIP.
+Aplicacao para atualizar o firmware do **Easymine Gateway** (ESP32), voltada a usuarios sem conhecimento tecnico. Versao simplificada do [ESP32 Flasher](https://github.com/toninxl/esp32_flasher), com interface grafica minimalista e importacao de firmware via ZIP.
 
 ## Funcionalidades
 
@@ -53,7 +53,7 @@ pip install pyinstaller
 pyinstaller build.spec
 ```
 
-O executavel e gerado em `dist/ESP32_Flasher.exe`.
+O executavel e gerado em `dist/Easymine_Gateway_Updater.exe`.
 
 ## Estrutura do Projeto
 
